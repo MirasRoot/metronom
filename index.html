@@ -1,0 +1,40 @@
+<!doctype html><html lang="tr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111"><link rel="manifest" href="manifest.json">
+<title>Metronom</title><style>
+body{margin:0;background:#111;color:#eee;font-family:system-ui;display:flex;flex-direction:column;align-items:center;gap:18px;padding:24px}
+#bpm{font-size:72px;font-weight:700}button,select{font-size:20px;padding:12px 18px;border-radius:10px;border:0;background:#2a2a2a;color:#eee}
+#go{background:#3b82f6;width:80%;font-size:26px}input[type=range]{width:90%}
+#dots{display:flex;gap:10px}.d{width:28px;height:28px;border-radius:50%;background:#333}.d.on{background:#3b82f6}.d.on.a{background:#f59e0b}
+</style></head><body>
+<div id="bpm">120</div>
+<input id="sl" type="range" min="30" max="300" value="120">
+<div><button id="m">−</button> <button id="p">+</button> <button id="tap">Tap</button></div>
+<select id="ts"><option>2</option><option>3</option><option selected>4</option><option>6</option></select>
+<div id="dots"></div>
+<button id="go">Başlat</button>
+<script>
+const $=id=>document.getElementById(id);
+let bpm=+localStorage.bpm||120,beats=+localStorage.beats||4,ctx,timer,next,beat=0,run=false,wl,taps=[];
+const q=[];
+function ui(){$('bpm').textContent=bpm;$('sl').value=bpm;$('ts').value=beats;
+ $('dots').innerHTML='';for(let i=0;i<beats;i++){const d=document.createElement('div');d.className='d';$('dots').appendChild(d)}
+ localStorage.bpm=bpm;localStorage.beats=beats}
+function setBpm(v){bpm=Math.max(30,Math.min(300,Math.round(v)));ui()}
+function click(t,acc){const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=acc?1200:800;
+ g.gain.setValueAtTime(.8,t);g.gain.exponentialRampToValueAtTime(.001,t+.05);o.connect(g).connect(ctx.destination);o.start(t);o.stop(t+.06)}
+function sched(){while(next<ctx.currentTime+.15){click(next,beat==0);q.push([next,beat]);next+=60/bpm;beat=(beat+1)%beats}}
+function draw(){while(q.length&&q[0][0]<=ctx.currentTime){const[,b]=q.shift();
+ [...$('dots').children].forEach((d,i)=>d.className='d'+(i==b?' on'+(b==0?' a':''):''))}
+ if(run)requestAnimationFrame(draw)}
+async function start(){ctx=ctx||new AudioContext();await ctx.resume();beat=0;next=ctx.currentTime+.05;run=true;
+ timer=setInterval(sched,25);draw();$('go').textContent='Durdur';
+ try{wl=await navigator.wakeLock.request('screen')}catch(e){}}
+function stop(){run=false;clearInterval(timer);q.length=0;$('go').textContent='Başlat';wl&&wl.release()}
+$('go').onclick=()=>run?stop():start();
+$('sl').oninput=e=>setBpm(e.target.value);$('m').onclick=()=>setBpm(bpm-1);$('p').onclick=()=>setBpm(bpm+1);
+$('ts').onchange=e=>{beats=+e.target.value;beat=0;ui()};
+$('tap').onclick=()=>{const n=performance.now();taps=taps.filter(t=>n-t<2500);taps.push(n);
+ if(taps.length>1)setBpm(60000/((n-taps[0])/(taps.length-1)))};
+ui();if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js');
+</script></body></html>
