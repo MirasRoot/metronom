@@ -1,6 +1,6 @@
 <!doctype html><html lang="tr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#111"><link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#111"><link rel="manifest" href="manifest.json"><link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>Metronom</title><style>
 body{margin:0;background:#111;color:#eee;font-family:system-ui;display:flex;flex-direction:column;align-items:center;gap:18px;padding:24px}
 #bpm{font-size:72px;font-weight:700}button,select{font-size:20px;padding:12px 18px;border-radius:10px;border:0;background:#2a2a2a;color:#eee}
@@ -14,27 +14,179 @@ body{margin:0;background:#111;color:#eee;font-family:system-ui;display:flex;flex
 <div id="dots"></div>
 <button id="go">Başlat</button>
 <script>
-const $=id=>document.getElementById(id);
-let bpm=+localStorage.bpm||120,beats=+localStorage.beats||4,ctx,timer,next,beat=0,run=false,wl,taps=[];
-const q=[];
-function ui(){$('bpm').textContent=bpm;$('sl').value=bpm;$('ts').value=beats;
- $('dots').innerHTML='';for(let i=0;i<beats;i++){const d=document.createElement('div');d.className='d';$('dots').appendChild(d)}
- localStorage.bpm=bpm;localStorage.beats=beats}
-function setBpm(v){bpm=Math.max(30,Math.min(300,Math.round(v)));ui()}
-function click(t,acc){const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=acc?1200:800;
- g.gain.setValueAtTime(.8,t);g.gain.exponentialRampToValueAtTime(.001,t+.05);o.connect(g).connect(ctx.destination);o.start(t);o.stop(t+.06)}
-function sched(){while(next<ctx.currentTime+.15){click(next,beat==0);q.push([next,beat]);next+=60/bpm;beat=(beat+1)%beats}}
-function draw(){while(q.length&&q[0][0]<=ctx.currentTime){const[,b]=q.shift();
- [...$('dots').children].forEach((d,i)=>d.className='d'+(i==b?' on'+(b==0?' a':''):''))}
- if(run)requestAnimationFrame(draw)}
-async function start(){ctx=ctx||new AudioContext();await ctx.resume();beat=0;next=ctx.currentTime+.05;run=true;
- timer=setInterval(sched,25);draw();$('go').textContent='Durdur';
- try{wl=await navigator.wakeLock.request('screen')}catch(e){}}
-function stop(){run=false;clearInterval(timer);q.length=0;$('go').textContent='Başlat';wl&&wl.release()}
-$('go').onclick=()=>run?stop():start();
-$('sl').oninput=e=>setBpm(e.target.value);$('m').onclick=()=>setBpm(bpm-1);$('p').onclick=()=>setBpm(bpm+1);
-$('ts').onchange=e=>{beats=+e.target.value;beat=0;ui()};
-$('tap').onclick=()=>{const n=performance.now();taps=taps.filter(t=>n-t<2500);taps.push(n);
- if(taps.length>1)setBpm(60000/((n-taps[0])/(taps.length-1)))};
-ui();if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js');
+const $ = id => document.getElementById(id);
+let bpm = 120,
+    beats = 4,
+    ctx = null,
+    bus = null,
+    timer = null,
+    raf = null,
+    nextNoteTime = 0,
+    beat = 0,
+    run = false,
+    runId = 0,
+    wl = null,
+    taps = [];
+const q = [];
+const LOOKAHEAD_MS = 25;
+const SCHEDULE_AHEAD_S = 0.25;
+try {
+  const b = Math.round(+localStorage.bpm), n = +localStorage.beats;
+  if (b >= 30 && b <= 300) bpm = b;
+  if ([2, 3, 4, 6].includes(n)) beats = n;
+} catch (e) {}
+let wlPending = false;
+
+function ui() {
+  $('bpm').textContent = bpm;
+  $('sl').value = bpm;
+  $('ts').value = beats;
+  if ($('dots').children.length !== beats) {
+    $('dots').innerHTML = '';
+    for (let i = 0; i < beats; i++) {
+      const d = document.createElement('div');
+      d.className = 'd';
+      $('dots').appendChild(d);
+    }
+  }
+  try { localStorage.bpm = bpm; localStorage.beats = beats; } catch (e) {}
+}
+
+function setBpm(v) {
+  bpm = Math.max(30, Math.min(300, Math.round(v)));
+  ui();
+}
+
+function click(t, acc) {
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.setValueAtTime(acc ? 1200 : 800, t);
+  g.gain.setValueAtTime(0.001, t);
+  g.gain.linearRampToValueAtTime(0.8, t + 0.002);
+  g.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+  o.connect(g);
+  g.connect(bus);
+  o.start(t);
+  o.stop(t + 0.055);
+  o.onended = () => { o.disconnect(); g.disconnect(); };
+}
+
+function sched() {
+  if (!run || !ctx || !bus || ctx.state !== 'running') return;
+  const now = ctx.currentTime;
+  if (nextNoteTime < now) {
+    nextNoteTime = now + 0.02;
+    q.length = 0;
+  }
+  while (nextNoteTime < now + SCHEDULE_AHEAD_S) {
+    click(nextNoteTime, beat === 0);
+    q.push([nextNoteTime, beat]);
+    nextNoteTime += 60 / bpm;
+    beat = (beat + 1) % beats;
+  }
+}
+
+function draw() {
+  if (!run) { raf = null; return; }
+  while (ctx && q.length && q[0][0] <= ctx.currentTime) {
+    const [, b] = q.shift();
+    [...$('dots').children].forEach((d, i) => d.className = 'd' + (i === b ? ' on' + (b === 0 ? ' a' : '') : ''));
+  }
+  raf = requestAnimationFrame(draw);
+}
+
+async function acquireWakeLock(id) {
+  if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+  if (wl || wlPending) return;
+  wlPending = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    wlPending = false;
+    if (!run || id !== runId || wl) {
+      lock.release().catch(() => {});
+      return;
+    }
+    wl = lock;
+    wl.addEventListener('release', () => { if (wl === lock) wl = null; });
+  } catch (e) { wlPending = false; }
+}
+
+function releaseWakeLock() {
+  if (!wl) return;
+  const lock = wl;
+  wl = null;
+  lock.release().catch(() => {});
+}
+
+async function start() {
+  if (run) return;
+  run = true;
+  const id = ++runId;
+  $('go').textContent = 'Durdur';
+  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+  try {
+    if (ctx.state !== 'running') await ctx.resume();
+  } catch (e) {
+    if (id === runId) stop();
+    return;
+  }
+  if (!run || id !== runId) return;
+  if (bus) { try { bus.disconnect(); } catch (e) {} }
+  bus = ctx.createGain();
+  bus.connect(ctx.destination);
+  beat = 0;
+  q.length = 0;
+  nextNoteTime = ctx.currentTime + 0.05;
+  if (timer !== null) clearInterval(timer);
+  sched();
+  timer = setInterval(sched, LOOKAHEAD_MS);
+  if (raf === null) raf = requestAnimationFrame(draw);
+  acquireWakeLock(id);
+}
+
+function stop() {
+  if (!run && timer === null && raf === null && !bus) return;
+  run = false;
+  runId++;
+  if (timer !== null) { clearInterval(timer); timer = null; }
+  if (raf !== null) { cancelAnimationFrame(raf); raf = null; }
+  if (bus) { try { bus.disconnect(); } catch (e) {} bus = null; }
+  q.length = 0;
+  [...$('dots').children].forEach(d => d.className = 'd');
+  $('go').textContent = 'Başlat';
+  releaseWakeLock();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!run) return;
+  if (document.visibilityState === 'visible') {
+    const id = runId;
+    if (ctx && ctx.state !== 'running') {
+      ctx.resume().then(() => {
+        if (!run || id !== runId) return;
+        if (nextNoteTime < ctx.currentTime) {
+          nextNoteTime = ctx.currentTime + 0.05;
+          q.length = 0;
+        }
+      }).catch(() => {});
+    } else if (ctx && nextNoteTime < ctx.currentTime) {
+      nextNoteTime = ctx.currentTime + 0.05;
+      q.length = 0;
+    }
+    if (!wl) acquireWakeLock(id);
+  }
+});
+
+$('go').onclick = () => run ? stop() : start();
+$('sl').oninput = e => setBpm(e.target.value);
+$('m').onclick = () => setBpm(bpm - 1);
+$('p').onclick = () => setBpm(bpm + 1);
+$('ts').onchange = e => { beats = +e.target.value; beat = 0; ui(); };
+$('tap').onclick = () => {
+  const n = performance.now();
+  taps = taps.filter(t => n - t < 2500);
+  taps.push(n);
+  if (taps.length > 1) setBpm(60000 / ((n - taps[0]) / (taps.length - 1)));
+};
+ui();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
 </script></body></html>
